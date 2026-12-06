@@ -2,6 +2,8 @@ pub mod schedule;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -10,19 +12,45 @@ pub struct Limit {
     pub kind: String,
     pub percent_used: f64,
     pub resets_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct MeterFile {
-    limits: Vec<Limit>,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeenSession {
+    pub limits: Vec<Limit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_ms: Option<f64>,
+    pub seen_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits_since: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Meter {
+    pub limits: Vec<Limit>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sessions: BTreeMap<String, SeenSession>,
+}
+
+pub fn parse_meter_file(raw: &str) -> Result<Meter, serde_json::Error> {
+    serde_json::from_str(raw)
 }
 
 pub fn parse_meter(raw: &str) -> Result<Vec<Limit>, serde_json::Error> {
-    serde_json::from_str::<MeterFile>(raw).map(|file| file.limits)
+    parse_meter_file(raw).map(|meter| meter.limits)
+}
+
+pub fn meter_file_json(meter: &Meter) -> String {
+    serde_json::to_string_pretty(meter).unwrap_or_default()
 }
 
 pub fn meter_json(limits: &[Limit]) -> String {
-    serde_json::to_string_pretty(&MeterFile { limits: limits.to_vec() }).unwrap_or_default()
+    meter_file_json(&Meter {
+        limits: limits.to_vec(),
+        sessions: BTreeMap::new(),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,9 +82,33 @@ pub fn limits_from_statusline(raw: &str) -> Result<Vec<Limit>, serde_json::Error
                 kind: kind.into(),
                 percent_used: window.used_percentage,
                 resets_at: DateTime::from_timestamp(window.resets_at as i64, 0)?,
+                observed_at: None,
             })
         })
         .collect())
+}
+
+const MAX_SESSION_ID: usize = 128;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reading {
+    pub session: Option<String>,
+    pub api_ms: Option<f64>,
+    pub limits: Vec<Limit>,
+}
+
+pub fn reading_from_statusline(raw: &str) -> Result<Reading, serde_json::Error> {
+    let limits = limits_from_statusline(raw)?;
+    let input: Value = serde_json::from_str(raw)?;
+    let session = input["session_id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= MAX_SESSION_ID)
+        .map(String::from);
+    Ok(Reading {
+        session,
+        api_ms: input["cost"]["total_api_duration_ms"].as_f64(),
+        limits,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +162,8 @@ struct CodexPayload {
 
 #[derive(Debug, Deserialize)]
 struct CodexLine {
+    #[serde(default)]
+    timestamp: Option<DateTime<Utc>>,
     payload: CodexPayload,
 }
 
@@ -123,14 +177,14 @@ pub fn window_kind(minutes: i64) -> String {
 }
 
 pub fn limits_from_codex_rollout(text: &str) -> Option<Vec<Limit>> {
-    let rate_limits = text
+    let (observed_at, rate_limits) = text
         .lines()
         .rev()
         .filter(|line| line.contains("\"rate_limits\""))
         .filter_map(|line| serde_json::from_str::<CodexLine>(line).ok())
         .filter(|line| line.payload.kind.as_deref() == Some("token_count"))
-        .filter_map(|line| line.payload.rate_limits)
-        .find(|limits| limits.limit_id.as_deref().is_none_or(|id| id == "codex"))?;
+        .filter_map(|line| Some((line.timestamp, line.payload.rate_limits?)))
+        .find(|(_, limits)| limits.limit_id.as_deref().is_none_or(|id| id == "codex"))?;
     Some(
         [rate_limits.primary, rate_limits.secondary]
             .into_iter()
@@ -140,6 +194,7 @@ pub fn limits_from_codex_rollout(text: &str) -> Option<Vec<Limit>> {
                     kind: window_kind(window.window_minutes?),
                     percent_used: window.used_percent,
                     resets_at: DateTime::from_timestamp(window.resets_at?, 0)?,
+                    observed_at,
                 })
             })
             .collect(),
@@ -160,18 +215,114 @@ pub fn merge_limits(stored: &[Limit], fresh: &[Limit]) -> Vec<Limit> {
         .collect();
     for new in fresh {
         let kept = match stored.iter().find(|old| old.kind == new.kind) {
-            Some(old) if same_window(old.resets_at, new.resets_at) => Limit {
-                kind: new.kind.clone(),
-                percent_used: old.percent_used.max(new.percent_used),
-                resets_at: old.resets_at.max(new.resets_at),
-            },
-            Some(old) if old.resets_at > new.resets_at => old.clone(),
-            _ => new.clone(),
+            Some(old) => merge_reading(old, new),
+            None => new.clone(),
         };
         merged.push(kept);
     }
     merged.sort_by(|a, b| a.kind.cmp(&b.kind));
     merged
+}
+
+fn merge_reading(old: &Limit, new: &Limit) -> Limit {
+    let same = same_window(old.resets_at, new.resets_at);
+    match (old.observed_at, new.observed_at) {
+        (Some(known), Some(seen)) if seen <= known => old.clone(),
+        (_, Some(_)) if same => Limit {
+            resets_at: old.resets_at.max(new.resets_at),
+            ..new.clone()
+        },
+        (_, Some(_)) => new.clone(),
+        (_, None) if same => Limit {
+            kind: new.kind.clone(),
+            percent_used: old.percent_used.max(new.percent_used),
+            resets_at: old.resets_at.max(new.resets_at),
+            observed_at: old.observed_at,
+        },
+        (_, None) if old.resets_at > new.resets_at => old.clone(),
+        (_, None) => new.clone(),
+    }
+}
+
+const SESSION_MEMORY_DAYS: i64 = 8;
+const MAX_SESSIONS: usize = 64;
+
+pub fn observe(meter: &Meter, reading: &Reading, now: DateTime<Utc>) -> Meter {
+    if reading.limits.is_empty() {
+        return meter.clone();
+    }
+    let seen: Vec<Limit> = reading
+        .limits
+        .iter()
+        .map(|limit| Limit {
+            observed_at: None,
+            ..limit.clone()
+        })
+        .collect();
+    let previous = reading.session.as_ref().and_then(|id| meter.sessions.get(id));
+    let (changed, progressed, since) = match previous {
+        None => (false, false, now),
+        Some(before) => {
+            let progressed = matches!((before.api_ms, reading.api_ms), (Some(was), Some(is)) if is > was);
+            let changed = before.limits != seen;
+            if !changed && !progressed && before.api_ms == reading.api_ms {
+                return meter.clone();
+            }
+            let since = if changed { now } else { before.limits_since.unwrap_or(before.seen_at) };
+            (changed, progressed, since)
+        }
+    };
+    let stored: Vec<Limit> = meter
+        .limits
+        .iter()
+        .map(|limit| Limit {
+            observed_at: limit.observed_at.filter(|observed| *observed <= now),
+            ..limit.clone()
+        })
+        .collect();
+    let confirmed_later = |kind: &str| {
+        stored
+            .iter()
+            .any(|limit| limit.kind == kind && limit.observed_at.is_some_and(|observed| observed > since))
+    };
+    let fresh: Vec<Limit> = seen
+        .iter()
+        .map(|limit| {
+            let live = limit.resets_at > now && (changed || (progressed && !confirmed_later(&limit.kind)));
+            Limit {
+                observed_at: live.then_some(now),
+                ..limit.clone()
+            }
+        })
+        .collect();
+    let mut sessions = meter.sessions.clone();
+    if let Some(id) = &reading.session {
+        sessions.insert(
+            id.clone(),
+            SeenSession {
+                limits: seen,
+                api_ms: reading.api_ms,
+                seen_at: now,
+                limits_since: Some(since),
+            },
+        );
+    }
+    let oldest_kept = now - Duration::days(SESSION_MEMORY_DAYS);
+    sessions.retain(|_, session| session.seen_at > oldest_kept);
+    while sessions.len() > MAX_SESSIONS {
+        let oldest = sessions
+            .iter()
+            .min_by_key(|(_, session)| session.seen_at)
+            .map(|(id, _)| id.clone());
+        match oldest {
+            Some(id) => sessions.remove(&id),
+            None => break,
+        };
+    }
+    Meter {
+        limits: merge_limits(&stored, &fresh),
+        sessions,
+    }
 }
 
 fn short_label(kind: &str) -> &str {
@@ -339,6 +490,22 @@ pub fn catch_up_targets(agents: &[Agent], provider: Provider, event_pane: Option
         .collect()
 }
 
+pub fn cancel_targets(agents: &[Agent], wrap: &Wrap) -> Vec<PaneRef> {
+    wrap.panes
+        .iter()
+        .filter(|pane| {
+            agents
+                .iter()
+                .any(|agent| agent.pane_id == pane.pane_id && agent.session == pane.session)
+        })
+        .cloned()
+        .collect()
+}
+
+pub fn wrap_still_hot(limits: &[Limit], wrap: &Wrap, now: DateTime<Utc>, threshold: f64) -> bool {
+    hot_limits(limits, now, threshold).any(|limit| wrap.kinds.contains(&limit.kind))
+}
+
 pub fn in_wrap_window(state: &State, now: DateTime<Utc>) -> bool {
     state
         .wrap
@@ -436,6 +603,7 @@ pub enum Action {
         kinds: Vec<String>,
     },
     Resume,
+    Cancel,
 }
 
 fn hot_limits<'a>(
@@ -448,6 +616,19 @@ fn hot_limits<'a>(
         .filter(move |limit| limit.resets_at > now && limit.percent_used >= threshold)
 }
 
+pub const CANCEL_HYSTERESIS: f64 = 5.0;
+
+fn held_limits<'a>(limits: &'a [Limit], wrap: &Wrap, now: DateTime<Utc>, threshold: f64) -> Vec<&'a Limit> {
+    limits
+        .iter()
+        .filter(|limit| limit.resets_at > now)
+        .filter(|limit| {
+            limit.percent_used >= threshold
+                || (wrap.kinds.contains(&limit.kind) && limit.percent_used > threshold - CANCEL_HYSTERESIS)
+        })
+        .collect()
+}
+
 pub fn evaluate(
     limits: &[Limit],
     state: &State,
@@ -457,18 +638,36 @@ pub fn evaluate(
 ) -> Action {
     let hot: Vec<&Limit> = hot_limits(limits, now, threshold).collect();
     let latest_reset = hot.iter().map(|limit| limit.resets_at + margin).max();
-    let kinds = || hot.iter().map(|limit| limit.kind.clone()).collect::<Vec<_>>();
+    let kinds = |held: &[&Limit]| held.iter().map(|limit| limit.kind.clone()).collect::<Vec<_>>();
+
+    let read = |kind: &String| limits.iter().any(|limit| &limit.kind == kind && limit.resets_at > now);
+    let before_reset = |wrap: &Wrap| {
+        wrap.attempts == 0 && !wrap.kinds.is_empty() && now + margin < wrap.resume_at && wrap.kinds.iter().all(read)
+    };
 
     match (&state.wrap, latest_reset) {
         (Some(wrap), Some(resume_at)) if resume_at > wrap.resume_at => Action::Extend {
             resume_at,
-            kinds: kinds(),
+            kinds: kinds(&hot),
         },
         (Some(wrap), _) if now >= wrap.resume_at => Action::Resume,
+        (Some(wrap), _) if before_reset(wrap) => {
+            let held = held_limits(limits, wrap, now, threshold);
+            match held.iter().map(|limit| limit.resets_at + margin).max() {
+                None => Action::Cancel,
+                Some(resume_at) if wrap.resume_at - resume_at > Duration::minutes(SAME_WINDOW_SLACK_MINUTES) => {
+                    Action::Extend {
+                        resume_at,
+                        kinds: kinds(&held),
+                    }
+                }
+                Some(_) => Action::Nothing,
+            }
+        }
         (Some(_), _) => Action::Nothing,
         (None, Some(resume_at)) => Action::WrapUp {
             resume_at,
-            kinds: kinds(),
+            kinds: kinds(&hot),
         },
         (None, None) => Action::Nothing,
     }
@@ -499,6 +698,8 @@ pub fn wrap_up_prompt(limits: &[Limit], kinds: &[String]) -> String {
     )
 }
 
+pub const CANCEL_PROMPT: &str = "[herdr-usage] El aviso anterior quedó cancelado: el uso del plan está por debajo del límite. Puedes seguir trabajando.";
+
 pub const RESUME_PROMPT: &str = "[herdr-usage] Ya se reinició el uso del plan. Retoma donde te quedaste, según la nota que dejaste antes del corte.";
 
 #[cfg(test)]
@@ -515,6 +716,7 @@ mod tests {
             kind: kind.into(),
             percent_used: percent,
             resets_at: at(reset_hour),
+            observed_at: None,
         }
     }
 
@@ -709,11 +911,13 @@ mod tests {
             kind: "seven_day".into(),
             percent_used: 40.0,
             resets_at: at(10) + Duration::seconds(2),
+            observed_at: None,
         };
         let fresh = Limit {
             kind: "seven_day".into(),
             percent_used: 55.0,
             resets_at: at(10),
+            observed_at: None,
         };
         let merged = merge_limits(&[stored.clone()], &[fresh]);
         assert_eq!(merged[0].percent_used, 55.0);
@@ -916,6 +1120,416 @@ mod tests {
         assert_eq!(second.attempts, 2);
         assert_eq!(retry_resume(&second, failed(), at(12)), None);
         assert_eq!(retry_resume(&first, vec![], at(11)), None);
+    }
+
+    fn seen(kind: &str, percent: f64, reset_hour: u32, observed: DateTime<Utc>) -> Limit {
+        Limit {
+            observed_at: Some(observed),
+            ..limit(kind, percent, reset_hour)
+        }
+    }
+
+    fn reading(session: Option<&str>, api_ms: Option<f64>, limits: &[Limit]) -> Reading {
+        Reading {
+            session: session.map(String::from),
+            api_ms,
+            limits: limits.to_vec(),
+        }
+    }
+
+    fn legacy_meter(limits: &[Limit]) -> Meter {
+        Meter {
+            limits: limits.to_vec(),
+            sessions: BTreeMap::new(),
+        }
+    }
+
+    fn open_wrap(kinds: &[&str], resume_hour: u32) -> State {
+        State {
+            wrap: Some(Wrap {
+                resume_at: at(resume_hour) + Duration::minutes(MARGIN),
+                kinds: kinds.iter().map(|kind| (*kind).to_string()).collect(),
+                panes: vec![],
+                attempts: 0,
+            }),
+            timer_for: Some(at(resume_hour) + Duration::minutes(MARGIN)),
+        }
+    }
+
+    #[test]
+    fn a_reading_observed_later_can_lower_the_value() {
+        let stored = [seen("seven_day", 99.0, 20, at(1))];
+        let merged = merge_limits(&stored, &[seen("seven_day", 1.0, 20, at(2))]);
+        assert_eq!(merged, [seen("seven_day", 1.0, 20, at(2))]);
+        let legacy = [limit("seven_day", 99.0, 20)];
+        assert_eq!(merge_limits(&legacy, &[seen("seven_day", 1.0, 20, at(2))])[0].percent_used, 1.0);
+    }
+
+    #[test]
+    fn a_reading_observed_later_can_move_to_an_earlier_reset() {
+        let stored = [seen("seven_day", 99.0, 20, at(1))];
+        let merged = merge_limits(&stored, &[seen("seven_day", 1.0, 12, at(2))]);
+        assert_eq!(merged, [seen("seven_day", 1.0, 12, at(2))]);
+    }
+
+    #[test]
+    fn a_reading_observed_earlier_or_at_the_same_time_changes_nothing() {
+        let stored = [seen("seven_day", 40.0, 20, at(5))];
+        assert_eq!(merge_limits(&stored, &[seen("seven_day", 10.0, 20, at(4))]), stored);
+        assert_eq!(merge_limits(&stored, &[seen("seven_day", 99.0, 20, at(4))]), stored);
+        assert_eq!(merge_limits(&stored, &[seen("seven_day", 10.0, 20, at(5))]), stored);
+    }
+
+    #[test]
+    fn unverified_readings_keep_the_old_protection_against_stale_sessions() {
+        let stored = [seen("five_hour", 60.0, 10, at(7))];
+        assert_eq!(merge_limits(&stored, &[limit("five_hour", 40.0, 10)]), stored);
+        assert_eq!(merge_limits(&stored, &[limit("five_hour", 99.0, 5)]), stored);
+        let raised = merge_limits(&stored, &[limit("five_hour", 70.0, 10)]);
+        assert_eq!(raised, [seen("five_hour", 70.0, 10, at(7))]);
+        assert_eq!(merge_limits(&stored, &[limit("five_hour", 2.0, 15)]), [limit("five_hour", 2.0, 15)]);
+    }
+
+    #[test]
+    fn same_window_keeps_the_later_reset_to_avoid_timer_churn() {
+        let stored = Limit {
+            resets_at: at(10) + Duration::seconds(2),
+            ..seen("seven_day", 40.0, 10, at(1))
+        };
+        let merged = merge_limits(&[stored.clone()], &[seen("seven_day", 41.0, 10, at(2))]);
+        assert_eq!(merged[0].resets_at, stored.resets_at);
+        assert_eq!(merged[0].percent_used, 41.0);
+    }
+
+    #[test]
+    fn plan_change_drops_the_weekly_reading_once_a_session_shows_it_is_live() {
+        let meter = legacy_meter(&[limit("seven_day", 99.0, 20)]);
+        let low = [limit("seven_day", 1.0, 20)];
+        let first = observe(&meter, &reading(Some("a"), Some(1000.0), &low), at(2));
+        assert_eq!(first.limits[0].percent_used, 99.0);
+        assert_eq!(
+            run(&first.limits, &State::default(), 2),
+            Action::WrapUp {
+                resume_at: at(20) + Duration::minutes(MARGIN),
+                kinds: vec!["seven_day".into()]
+            }
+        );
+        let second = observe(&first, &reading(Some("a"), Some(2500.0), &low), at(3));
+        assert_eq!(second.limits, [seen("seven_day", 1.0, 20, at(3))]);
+        assert_eq!(run(&second.limits, &State::default(), 3), Action::Nothing);
+        assert_eq!(run(&second.limits, &open_wrap(&["seven_day"], 20), 3), Action::Cancel);
+    }
+
+    #[test]
+    fn plan_change_with_an_earlier_reset_is_accepted_from_a_live_session() {
+        let meter = legacy_meter(&[limit("seven_day", 99.0, 20)]);
+        let low = [limit("seven_day", 1.0, 12)];
+        let first = observe(&meter, &reading(Some("a"), Some(1000.0), &low), at(2));
+        assert_eq!(first.limits, [limit("seven_day", 99.0, 20)]);
+        let second = observe(&first, &reading(Some("a"), Some(1001.0), &low), at(3));
+        assert_eq!(second.limits, [seen("seven_day", 1.0, 12, at(3))]);
+    }
+
+    #[test]
+    fn a_changed_value_also_shows_the_session_is_live() {
+        let meter = legacy_meter(&[limit("seven_day", 99.0, 20)]);
+        let first = observe(&meter, &reading(Some("a"), None, &[limit("seven_day", 1.0, 20)]), at(2));
+        assert_eq!(first.limits[0].percent_used, 99.0);
+        let second = observe(&first, &reading(Some("a"), None, &[limit("seven_day", 1.2, 20)]), at(3));
+        assert_eq!(second.limits[0].percent_used, 1.2);
+    }
+
+    #[test]
+    fn an_idle_session_repeating_its_old_reading_is_not_news() {
+        let high = [limit("seven_day", 99.0, 20)];
+        let low = [limit("seven_day", 1.0, 20)];
+        let mut meter = observe(&Meter::default(), &reading(Some("idle"), Some(500.0), &high), at(1));
+        meter = observe(&meter, &reading(Some("busy"), Some(100.0), &low), at(2));
+        meter = observe(&meter, &reading(Some("busy"), Some(200.0), &low), at(3));
+        assert_eq!(meter.limits[0].percent_used, 1.0);
+        let woke = observe(&meter, &reading(Some("idle"), Some(500.0), &high), at(4));
+        assert_eq!(woke, meter);
+        let answered = observe(&woke, &reading(Some("idle"), Some(900.0), &low), at(5));
+        assert_eq!(answered.limits, [seen("seven_day", 1.0, 20, at(5))]);
+    }
+
+    #[test]
+    fn a_session_never_seen_before_can_raise_but_not_lower() {
+        let meter = Meter {
+            limits: vec![seen("five_hour", 60.0, 10, at(7))],
+            sessions: BTreeMap::new(),
+        };
+        let lower = observe(&meter, &reading(Some("new"), Some(10.0), &[limit("five_hour", 40.0, 10)]), at(8));
+        assert_eq!(lower.limits, meter.limits);
+        assert!(lower.sessions.contains_key("new"));
+        let higher = observe(&meter, &reading(Some("new"), Some(10.0), &[limit("five_hour", 75.0, 10)]), at(8));
+        assert_eq!(higher.limits[0].percent_used, 75.0);
+        let anonymous = observe(&meter, &reading(None, None, &[limit("five_hour", 40.0, 10)]), at(8));
+        assert_eq!(anonymous, meter);
+    }
+
+    #[test]
+    fn normal_growth_within_a_window_still_raises_the_reading() {
+        let mut meter = Meter::default();
+        for (hour, api, percent) in [(1, 10.0, 20.0), (2, 20.0, 45.0), (3, 30.0, 91.0)] {
+            meter = observe(&meter, &reading(Some("a"), Some(api), &[limit("five_hour", percent, 10)]), at(hour));
+        }
+        assert_eq!(meter.limits[0].percent_used, 91.0);
+        assert!(matches!(run(&meter.limits, &State::default(), 3), Action::WrapUp { .. }));
+    }
+
+    #[test]
+    fn an_empty_reading_changes_nothing_and_old_sessions_are_forgotten() {
+        let meter = observe(&Meter::default(), &reading(Some("a"), Some(1.0), &[limit("seven_day", 5.0, 20)]), at(1));
+        assert_eq!(observe(&meter, &reading(Some("b"), Some(1.0), &[]), at(2)), meter);
+        let much_later = at(1) + Duration::days(9);
+        let next = observe(&meter, &reading(Some("b"), Some(1.0), &[limit("seven_day", 6.0, 20)]), much_later);
+        assert_eq!(next.sessions.keys().collect::<Vec<_>>(), ["b"]);
+        let mut crowded = Meter::default();
+        for index in 0..80 {
+            let id = format!("s{index}");
+            let moment = at(1) + Duration::minutes(index);
+            crowded = observe(&crowded, &reading(Some(&id), None, &[limit("seven_day", 5.0, 20)]), moment);
+        }
+        assert_eq!(crowded.sessions.len(), 64);
+        assert!(crowded.sessions.contains_key("s79"));
+        assert!(!crowded.sessions.contains_key("s0"));
+    }
+
+    fn minute(minutes: i64) -> DateTime<Utc> {
+        at(8) + Duration::minutes(minutes)
+    }
+
+    #[test]
+    fn a_request_that_ends_with_its_old_reading_does_not_lower_a_newer_one() {
+        let warm = [limit("five_hour", 85.0, 10)];
+        let before_crossing = [limit("five_hour", 89.0, 10)];
+        let mut meter = observe(&Meter::default(), &reading(Some("a"), Some(100.0), &warm), minute(0));
+        meter = observe(&meter, &reading(Some("b"), Some(100.0), &warm), minute(0));
+        meter = observe(&meter, &reading(Some("a"), Some(100.0), &before_crossing), minute(1));
+        meter = observe(&meter, &reading(Some("b"), Some(200.0), &[limit("five_hour", 96.0, 10)]), minute(3));
+        assert_eq!(meter.limits, [seen("five_hour", 96.0, 10, minute(3))]);
+        meter = observe(&meter, &reading(Some("a"), Some(400.0), &before_crossing), minute(6));
+        assert_eq!(meter.limits, [seen("five_hour", 96.0, 10, minute(3))]);
+        assert_eq!(meter.sessions["a"].api_ms, Some(400.0));
+        meter = observe(&meter, &reading(Some("a"), Some(500.0), &[limit("five_hour", 97.0, 10)]), minute(7));
+        assert_eq!(meter.limits, [seen("five_hour", 97.0, 10, minute(7))]);
+    }
+
+    #[test]
+    fn a_repeated_reading_still_lowers_a_value_nobody_confirmed_after_it() {
+        let low = [limit("seven_day", 1.0, 20)];
+        let stale = Meter {
+            limits: vec![seen("seven_day", 99.0, 20, minute(0))],
+            sessions: BTreeMap::new(),
+        };
+        let first = observe(&stale, &reading(Some("a"), Some(1000.0), &low), minute(5));
+        assert_eq!(first.limits[0].percent_used, 99.0);
+        let second = observe(&first, &reading(Some("a"), Some(2000.0), &low), minute(9));
+        assert_eq!(second.limits, [seen("seven_day", 1.0, 20, minute(9))]);
+    }
+
+    #[test]
+    fn a_live_reading_of_a_window_that_already_ended_does_not_replace_the_current_one() {
+        let current = [limit("seven_day", 96.0, 20)];
+        let mut meter = observe(&Meter::default(), &reading(Some("b"), Some(1.0), &current), at(8));
+        meter = observe(&meter, &reading(Some("a"), Some(1.0), &[limit("seven_day", 40.0, 7)]), at(8));
+        assert_eq!(meter.limits, current);
+        let ended = observe(&meter, &reading(Some("a"), Some(2.0), &[limit("seven_day", 0.0, 7)]), at(9));
+        assert_eq!(ended.limits, current);
+        assert!(matches!(run(&ended.limits, &State::default(), 9), Action::WrapUp { .. }));
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_hide_live_readings() {
+        let mut meter = observe(&Meter::default(), &reading(Some("a"), Some(1.0), &[limit("five_hour", 50.0, 20)]), at(12));
+        meter = observe(&meter, &reading(Some("a"), Some(2.0), &[limit("five_hour", 51.0, 20)]), at(12));
+        assert_eq!(meter.limits, [seen("five_hour", 51.0, 20, at(12))]);
+        let behind = observe(&meter, &reading(Some("a"), Some(3.0), &[limit("five_hour", 95.0, 20)]), at(8));
+        assert_eq!(behind.limits, [seen("five_hour", 95.0, 20, at(8))]);
+        assert!(matches!(run(&behind.limits, &State::default(), 8), Action::WrapUp { .. }));
+        let unknown = observe(&meter, &reading(Some("new"), Some(1.0), &[limit("five_hour", 95.0, 20)]), at(8));
+        assert_eq!(unknown.limits[0].percent_used, 95.0);
+        let repeated = observe(&meter, &reading(Some("a"), Some(2.0), &[limit("five_hour", 51.0, 20)]), at(8));
+        assert_eq!(repeated.limits[0].percent_used, 51.0);
+    }
+
+    #[test]
+    fn statusline_reading_carries_the_session_and_its_api_time() {
+        let raw = r#"{"session_id":"abc","cost":{"total_api_duration_ms":2300},"rate_limits":{"seven_day":{"used_percentage":3,"resets_at":1794823200}}}"#;
+        let parsed = reading_from_statusline(raw).unwrap();
+        assert_eq!(parsed.session.as_deref(), Some("abc"));
+        assert_eq!(parsed.api_ms, Some(2300.0));
+        assert_eq!(parsed.limits.len(), 1);
+        assert_eq!(parsed.limits[0].observed_at, None);
+        let bare = reading_from_statusline(r#"{"session_id":7,"cost":"x","rate_limits":null}"#).unwrap();
+        assert_eq!(bare, reading(None, None, &[]));
+        let long = format!(r#"{{"session_id":"{}"}}"#, "x".repeat(200));
+        assert_eq!(reading_from_statusline(&long).unwrap().session, None);
+    }
+
+    #[test]
+    fn meter_file_keeps_sessions_and_still_reads_the_old_format() {
+        let meter = observe(&Meter::default(), &reading(Some("a"), Some(1.0), &[limit("seven_day", 5.0, 20)]), at(1));
+        let live = observe(&meter, &reading(Some("a"), Some(2.0), &[limit("seven_day", 6.0, 20)]), at(2));
+        let raw = meter_file_json(&live);
+        assert_eq!(parse_meter_file(&raw).unwrap(), live);
+        assert!(raw.contains("\"observedAt\""));
+        assert_eq!(parse_meter(&raw).unwrap(), live.limits);
+        let old = r#"{"limits":[{"kind":"five_hour","percentUsed":4,"resetsAt":"2026-11-08T10:10:00.000Z"}]}"#;
+        let loaded = parse_meter_file(old).unwrap();
+        assert!(loaded.sessions.is_empty());
+        assert_eq!(loaded.limits[0].observed_at, None);
+        assert!(!meter_json(&loaded.limits).contains("sessions"));
+        assert!(parse_meter_file("{}").is_err());
+    }
+
+    #[test]
+    fn codex_readings_carry_the_time_of_their_line() {
+        let line = token_count(
+            r#"{"limit_id":"codex","primary":{"used_percent":7.0,"window_minutes":10080,"resets_at":1795402180},"secondary":null}"#,
+        );
+        let limits = limits_from_codex_rollout(&line).unwrap();
+        let observed = Utc.with_ymd_and_hms(2026, 11, 18, 16, 16, 8).unwrap() + Duration::milliseconds(624);
+        assert_eq!(limits[0].observed_at, Some(observed));
+        let stored = [Limit {
+            percent_used: 99.0,
+            observed_at: Some(observed - Duration::hours(1)),
+            ..limits[0].clone()
+        }];
+        assert_eq!(merge_limits(&stored, &limits)[0].percent_used, 7.0);
+        assert_eq!(merge_limits(&limits, &stored)[0].percent_used, 7.0);
+        assert_eq!(merge_limits(&limits, &limits), limits);
+        let untimed = r#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":7.0,"window_minutes":10080,"resets_at":1795402180}}}}"#;
+        assert_eq!(limits_from_codex_rollout(untimed).unwrap()[0].observed_at, None);
+    }
+
+    #[test]
+    fn open_wrap_is_cancelled_when_its_limits_read_below_the_threshold() {
+        let state = open_wrap(&["seven_day"], 20);
+        assert_eq!(run(&[limit("seven_day", 1.0, 20)], &state, 9), Action::Cancel);
+        assert_eq!(run(&[limit("seven_day", 85.0, 20)], &state, 9), Action::Cancel);
+        assert_eq!(run(&[limit("seven_day", 90.0, 20)], &state, 9), Action::Nothing);
+        let both = open_wrap(&["five_hour", "seven_day"], 20);
+        assert_eq!(run(&[limit("five_hour", 3.0, 10), limit("seven_day", 1.0, 20)], &both, 9), Action::Cancel);
+    }
+
+    #[test]
+    fn a_reading_just_under_the_threshold_does_not_cancel_the_wrap() {
+        let state = open_wrap(&["seven_day"], 20);
+        assert_eq!(run(&[limit("seven_day", 89.9, 20)], &state, 9), Action::Nothing);
+        assert_eq!(run(&[limit("seven_day", 85.1, 20)], &state, 9), Action::Nothing);
+        let both = open_wrap(&["five_hour", "seven_day"], 20);
+        assert_eq!(run(&[limit("five_hour", 3.0, 10), limit("seven_day", 88.0, 20)], &both, 9), Action::Nothing);
+        assert_ne!(run(&[limit("five_hour", 88.0, 10), limit("seven_day", 3.0, 20)], &both, 9), Action::Cancel);
+        assert_eq!(run(&[limit("seven_day", 88.0, 20)], &State::default(), 9), Action::Nothing);
+    }
+
+    #[test]
+    fn a_reading_bouncing_around_the_threshold_asks_to_wrap_up_only_once() {
+        let mut state = State::default();
+        let mut actions = Vec::new();
+        for percent in [89.0, 96.0, 89.0, 97.0, 88.0, 91.0] {
+            let limits = [limit("five_hour", percent, 10)];
+            let action = run(&limits, &state, 8);
+            match &action {
+                Action::WrapUp { resume_at, kinds } => {
+                    state.wrap = Some(Wrap {
+                        resume_at: *resume_at,
+                        kinds: kinds.clone(),
+                        panes: vec![],
+                        attempts: 0,
+                    });
+                }
+                Action::Cancel => state.wrap = None,
+                _ => {}
+            }
+            actions.push(action);
+        }
+        let wraps = actions.iter().filter(|action| matches!(action, Action::WrapUp { .. })).count();
+        assert_eq!(wraps, 1);
+        assert!(!actions.contains(&Action::Cancel));
+    }
+
+    #[test]
+    fn the_later_limit_just_under_the_threshold_does_not_move_the_resume_time() {
+        let state = open_wrap(&["five_hour", "seven_day"], 20);
+        let limits = [limit("five_hour", 95.0, 10), limit("seven_day", 88.0, 20)];
+        assert_eq!(run(&limits, &state, 9), Action::Nothing);
+        let cooled = [limit("five_hour", 95.0, 10), limit("seven_day", 85.0, 20)];
+        assert!(matches!(run(&cooled, &state, 9), Action::Extend { .. }));
+    }
+
+    #[test]
+    fn open_wrap_is_not_cancelled_without_a_live_reading_of_every_limit() {
+        let state = open_wrap(&["seven_day"], 20);
+        assert_eq!(run(&[], &state, 9), Action::Nothing);
+        assert_eq!(run(&[limit("five_hour", 3.0, 10)], &state, 9), Action::Nothing);
+        assert_eq!(run(&[limit("seven_day", 1.0, 8)], &state, 9), Action::Nothing);
+        let both = open_wrap(&["five_hour", "seven_day"], 20);
+        assert_eq!(run(&[limit("seven_day", 1.0, 20)], &both, 9), Action::Nothing);
+    }
+
+    #[test]
+    fn the_normal_reset_still_ends_in_resume_not_in_cancel() {
+        let mut state = open_wrap(&["five_hour"], 10);
+        state.wrap.as_mut().unwrap().resume_at = at(10) + Duration::minutes(MARGIN);
+        let new_window = [limit("five_hour", 0.0, 15)];
+        let after_reset = at(10) + Duration::minutes(1);
+        assert_eq!(evaluate(&new_window, &state, after_reset, 90.0, Duration::minutes(MARGIN)), Action::Nothing);
+        assert_eq!(run(&new_window, &state, 11), Action::Resume);
+        let mut retrying = open_wrap(&["five_hour"], 12);
+        retrying.wrap.as_mut().unwrap().attempts = 1;
+        assert_eq!(run(&new_window, &retrying, 11), Action::Nothing);
+    }
+
+    #[test]
+    fn resume_time_moves_earlier_when_the_later_limit_cools_down() {
+        let state = open_wrap(&["five_hour", "seven_day"], 20);
+        let limits = [limit("five_hour", 95.0, 10), limit("seven_day", 1.0, 20)];
+        assert_eq!(
+            run(&limits, &state, 9),
+            Action::Extend {
+                resume_at: at(10) + Duration::minutes(MARGIN),
+                kinds: vec!["five_hour".into()]
+            }
+        );
+        assert_eq!(run(&[limit("five_hour", 95.0, 10)], &state, 9), Action::Nothing);
+        let mut jitter = open_wrap(&["five_hour"], 10);
+        jitter.wrap.as_mut().unwrap().resume_at = at(10) + Duration::minutes(MARGIN) + Duration::seconds(3);
+        assert_eq!(run(&[limit("five_hour", 95.0, 10)], &jitter, 9), Action::Nothing);
+    }
+
+    #[test]
+    fn cancel_reaches_only_the_panes_that_keep_the_same_session() {
+        let agents = [
+            agent("w1:p1", "claude", "idle"),
+            agent("w1:p2", "claude", "working"),
+            Agent {
+                session: Some("otra".into()),
+                ..agent("w1:p3", "claude", "idle")
+            },
+        ];
+        let targets: Vec<String> = cancel_targets(&agents, &wrap_with(&["w1:p1", "w1:p2", "w1:p3", "w1:p9"], 0))
+            .into_iter()
+            .map(|pane| pane.pane_id)
+            .collect();
+        assert_eq!(targets, ["w1:p1", "w1:p2"]);
+    }
+
+    #[test]
+    fn catch_up_needs_a_limit_of_the_wrap_still_over_the_threshold() {
+        let wrap = wrap_with(&[], 0);
+        assert!(wrap_still_hot(&[limit("five_hour", 95.0, 10)], &wrap, at(9), 90.0));
+        assert!(!wrap_still_hot(&[limit("five_hour", 10.0, 10)], &wrap, at(9), 90.0));
+        assert!(!wrap_still_hot(&[limit("seven_day", 95.0, 20)], &wrap, at(9), 90.0));
+        assert!(!wrap_still_hot(&[limit("five_hour", 95.0, 8)], &wrap, at(9), 90.0));
+        assert!(!wrap_still_hot(&[], &wrap, at(9), 90.0));
+    }
+
+    #[test]
+    fn cancel_prompt_is_tagged_like_the_other_messages() {
+        assert!(CANCEL_PROMPT.starts_with("[herdr-usage] "));
     }
 
     #[test]
