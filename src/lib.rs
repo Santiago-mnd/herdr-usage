@@ -23,6 +23,8 @@ pub struct SeenSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_ms: Option<f64>,
     pub seen_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits_since: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -258,22 +260,39 @@ pub fn observe(meter: &Meter, reading: &Reading, now: DateTime<Utc>) -> Meter {
         })
         .collect();
     let previous = reading.session.as_ref().and_then(|id| meter.sessions.get(id));
-    let live = match previous {
-        None => false,
+    let (changed, progressed, since) = match previous {
+        None => (false, false, now),
         Some(before) => {
             let progressed = matches!((before.api_ms, reading.api_ms), (Some(was), Some(is)) if is > was);
             let changed = before.limits != seen;
             if !changed && !progressed && before.api_ms == reading.api_ms {
                 return meter.clone();
             }
-            changed || progressed
+            let since = if changed { now } else { before.limits_since.unwrap_or(before.seen_at) };
+            (changed, progressed, since)
         }
+    };
+    let stored: Vec<Limit> = meter
+        .limits
+        .iter()
+        .map(|limit| Limit {
+            observed_at: limit.observed_at.filter(|observed| *observed <= now),
+            ..limit.clone()
+        })
+        .collect();
+    let confirmed_later = |kind: &str| {
+        stored
+            .iter()
+            .any(|limit| limit.kind == kind && limit.observed_at.is_some_and(|observed| observed > since))
     };
     let fresh: Vec<Limit> = seen
         .iter()
-        .map(|limit| Limit {
-            observed_at: live.then_some(now),
-            ..limit.clone()
+        .map(|limit| {
+            let live = limit.resets_at > now && (changed || (progressed && !confirmed_later(&limit.kind)));
+            Limit {
+                observed_at: live.then_some(now),
+                ..limit.clone()
+            }
         })
         .collect();
     let mut sessions = meter.sessions.clone();
@@ -284,6 +303,7 @@ pub fn observe(meter: &Meter, reading: &Reading, now: DateTime<Utc>) -> Meter {
                 limits: seen,
                 api_ms: reading.api_ms,
                 seen_at: now,
+                limits_since: Some(since),
             },
         );
     }
@@ -300,7 +320,7 @@ pub fn observe(meter: &Meter, reading: &Reading, now: DateTime<Utc>) -> Meter {
         };
     }
     Meter {
-        limits: merge_limits(&meter.limits, &fresh),
+        limits: merge_limits(&stored, &fresh),
         sessions,
     }
 }
@@ -1274,6 +1294,64 @@ mod tests {
         assert_eq!(crowded.sessions.len(), 64);
         assert!(crowded.sessions.contains_key("s79"));
         assert!(!crowded.sessions.contains_key("s0"));
+    }
+
+    fn minute(minutes: i64) -> DateTime<Utc> {
+        at(8) + Duration::minutes(minutes)
+    }
+
+    #[test]
+    fn a_request_that_ends_with_its_old_reading_does_not_lower_a_newer_one() {
+        let warm = [limit("five_hour", 85.0, 10)];
+        let before_crossing = [limit("five_hour", 89.0, 10)];
+        let mut meter = observe(&Meter::default(), &reading(Some("a"), Some(100.0), &warm), minute(0));
+        meter = observe(&meter, &reading(Some("b"), Some(100.0), &warm), minute(0));
+        meter = observe(&meter, &reading(Some("a"), Some(100.0), &before_crossing), minute(1));
+        meter = observe(&meter, &reading(Some("b"), Some(200.0), &[limit("five_hour", 96.0, 10)]), minute(3));
+        assert_eq!(meter.limits, [seen("five_hour", 96.0, 10, minute(3))]);
+        meter = observe(&meter, &reading(Some("a"), Some(400.0), &before_crossing), minute(6));
+        assert_eq!(meter.limits, [seen("five_hour", 96.0, 10, minute(3))]);
+        assert_eq!(meter.sessions["a"].api_ms, Some(400.0));
+        meter = observe(&meter, &reading(Some("a"), Some(500.0), &[limit("five_hour", 97.0, 10)]), minute(7));
+        assert_eq!(meter.limits, [seen("five_hour", 97.0, 10, minute(7))]);
+    }
+
+    #[test]
+    fn a_repeated_reading_still_lowers_a_value_nobody_confirmed_after_it() {
+        let low = [limit("seven_day", 1.0, 20)];
+        let stale = Meter {
+            limits: vec![seen("seven_day", 99.0, 20, minute(0))],
+            sessions: BTreeMap::new(),
+        };
+        let first = observe(&stale, &reading(Some("a"), Some(1000.0), &low), minute(5));
+        assert_eq!(first.limits[0].percent_used, 99.0);
+        let second = observe(&first, &reading(Some("a"), Some(2000.0), &low), minute(9));
+        assert_eq!(second.limits, [seen("seven_day", 1.0, 20, minute(9))]);
+    }
+
+    #[test]
+    fn a_live_reading_of_a_window_that_already_ended_does_not_replace_the_current_one() {
+        let current = [limit("seven_day", 96.0, 20)];
+        let mut meter = observe(&Meter::default(), &reading(Some("b"), Some(1.0), &current), at(8));
+        meter = observe(&meter, &reading(Some("a"), Some(1.0), &[limit("seven_day", 40.0, 7)]), at(8));
+        assert_eq!(meter.limits, current);
+        let ended = observe(&meter, &reading(Some("a"), Some(2.0), &[limit("seven_day", 0.0, 7)]), at(9));
+        assert_eq!(ended.limits, current);
+        assert!(matches!(run(&ended.limits, &State::default(), 9), Action::WrapUp { .. }));
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_hide_live_readings() {
+        let mut meter = observe(&Meter::default(), &reading(Some("a"), Some(1.0), &[limit("five_hour", 50.0, 20)]), at(12));
+        meter = observe(&meter, &reading(Some("a"), Some(2.0), &[limit("five_hour", 51.0, 20)]), at(12));
+        assert_eq!(meter.limits, [seen("five_hour", 51.0, 20, at(12))]);
+        let behind = observe(&meter, &reading(Some("a"), Some(3.0), &[limit("five_hour", 95.0, 20)]), at(8));
+        assert_eq!(behind.limits, [seen("five_hour", 95.0, 20, at(8))]);
+        assert!(matches!(run(&behind.limits, &State::default(), 8), Action::WrapUp { .. }));
+        let unknown = observe(&meter, &reading(Some("new"), Some(1.0), &[limit("five_hour", 95.0, 20)]), at(8));
+        assert_eq!(unknown.limits[0].percent_used, 95.0);
+        let repeated = observe(&meter, &reading(Some("a"), Some(2.0), &[limit("five_hour", 51.0, 20)]), at(8));
+        assert_eq!(repeated.limits[0].percent_used, 51.0);
     }
 
     #[test]
