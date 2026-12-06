@@ -7,10 +7,10 @@ use std::process::{Command, ExitCode};
 use chrono::{DateTime, Duration, Local, Utc};
 use herdr_usage::schedule::job_name;
 use herdr_usage::{
-    Action, Agent, Limit, PaneRef, Provider, RESUME_PROMPT, Readiness, State, Wrap, catch_up_targets, evaluate,
-    in_wrap_window, kind_label, limits_from_codex_rollout, limits_from_statusline, merge_limits, meter_json,
-    parse_meter, readiness, render_meter, retry_resume, session_from_socket, timer_needed, wrap_up_prompt,
-    wrap_up_targets,
+    Action, Agent, CANCEL_PROMPT, Limit, Meter, PaneRef, Provider, RESUME_PROMPT, Readiness, State, Wrap,
+    cancel_targets, catch_up_targets, evaluate, in_wrap_window, kind_label, limits_from_codex_rollout, merge_limits,
+    meter_file_json, observe, parse_meter_file, readiness, reading_from_statusline, render_meter, retry_resume,
+    session_from_socket, timer_needed, wrap_still_hot, wrap_up_prompt, wrap_up_targets,
 };
 use serde_json::Value;
 #[cfg(unix)]
@@ -24,12 +24,14 @@ const CODEX_TAIL_BYTES: u64 = 1 << 20;
 const STABLE_LINK: &str = ".local/bin/herdr-usage";
 const HELP: &str = "herdr-usage: plugin de herdr que mide el uso del plan de Claude y de Codex y actúa sobre sus panes.
 
-Uso: herdr-usage <hook|status|statusline> [opciones]
+Uso: herdr-usage <hook|status|statusline|reset> [opciones]
 
 Comandos:
   hook                evalúa el uso y actúa; lo llaman los eventos de herdr, el arranque y la tarea de regreso
   status              muestra lecturas, estado y lo que haría, sin actuar
   statusline          statusline de Claude Code: lee el JSON por stdin, guarda el uso y dibuja la barra
+  reset               borra las lecturas de uso y el cierre abierto de esta sesión, y cancela la tarea de regreso;
+                      no avisa a los panes
 
 Opciones:
   --provider <id>     claude o codex: evalúa solo ese proveedor (por defecto los dos; Codex solo si existe su carpeta)
@@ -50,6 +52,7 @@ enum Mode {
     Hook,
     Status,
     Statusline,
+    Reset,
 }
 
 #[derive(Clone)]
@@ -121,6 +124,7 @@ fn parse_args() -> Result<Option<Config>, String> {
         Some("hook") => Mode::Hook,
         Some("status") => Mode::Status,
         Some("statusline") => Mode::Statusline,
+        Some("reset") => Mode::Reset,
         Some("-h" | "--help") | None => return Ok(None),
         Some(other) => return Err(format!("comando desconocido: {other}")),
     };
@@ -221,21 +225,32 @@ fn save_state(path: &Path, state: &State) -> std::io::Result<()> {
     fs::rename(tmp, path)
 }
 
-fn read_limits(path: &Path) -> Result<Vec<Limit>, String> {
+fn read_meter(path: &Path) -> Result<Meter, String> {
     let raw = fs::read_to_string(path).map_err(|err| format!("no pude leer {}: {err}", path.display()))?;
-    parse_meter(&raw).map_err(|err| format!("el archivo de uso no tiene el formato esperado: {err}"))
+    parse_meter_file(&raw).map_err(|err| format!("el archivo de uso no tiene el formato esperado: {err}"))
+}
+
+fn read_limits(path: &Path) -> Result<Vec<Limit>, String> {
+    read_meter(path).map(|meter| meter.limits)
+}
+
+fn update_meter(path: &Path, change: impl Fn(&Meter) -> Meter) -> std::io::Result<Vec<Limit>> {
+    let _lock = lock_state(path)?;
+    let stored = read_meter(path).unwrap_or_default();
+    let updated = change(&stored);
+    if updated != stored {
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, meter_file_json(&updated))?;
+        fs::rename(tmp, path)?;
+    }
+    Ok(updated.limits)
 }
 
 fn store_fresh_limits(path: &Path, fresh: &[Limit]) -> std::io::Result<Vec<Limit>> {
-    let _lock = lock_state(path)?;
-    let stored = read_limits(path).unwrap_or_default();
-    let merged = merge_limits(&stored, fresh);
-    if merged != stored {
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, meter_json(&merged))?;
-        fs::rename(tmp, path)?;
-    }
-    Ok(merged)
+    update_meter(path, |stored| Meter {
+        limits: merge_limits(&stored.limits, fresh),
+        sessions: stored.sessions.clone(),
+    })
 }
 
 fn codex_sessions_dir() -> PathBuf {
@@ -360,9 +375,12 @@ fn ensure_stable_link(config: &Config) {
 fn statusline(config: &Config) {
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
-    let fresh = limits_from_statusline(&raw).unwrap_or_default();
     let meter = config.meter_path();
-    let limits = store_fresh_limits(&meter, &fresh).unwrap_or_else(|_| read_limits(&meter).unwrap_or(fresh));
+    let limits = match reading_from_statusline(&raw) {
+        Ok(reading) => update_meter(&meter, |stored| observe(stored, &reading, Utc::now()))
+            .unwrap_or_else(|_| read_limits(&meter).unwrap_or(reading.limits)),
+        Err(_) => read_limits(&meter).unwrap_or_default(),
+    };
     let columns = std::env::var("COLUMNS").ok().and_then(|value| value.parse().ok());
     println!("{}", render_meter(&limits, Utc::now(), columns));
 }
@@ -532,6 +550,73 @@ fn catch_up(config: &Config, herdr: &Herdr, limits: &[Limit], wrap: &mut Wrap) {
         ));
         wrap.panes.extend(reached);
     }
+}
+
+fn cancel_timer(config: &Config, state: &State) {
+    if let Some(at) = state.timer_for {
+        scheduler::cancel(config, &job_name(config.provider, &config.session, at));
+    }
+}
+
+fn cancel_wrap(config: &Config, herdr: &Herdr, wrap: &Wrap) {
+    let targets = match herdr.agents() {
+        Ok(agents) => cancel_targets(&agents, wrap),
+        Err(err) => {
+            log(&format!("no pude listar los agentes: {err}"));
+            Vec::new()
+        }
+    };
+    let reached = deliver(config, herdr, targets, CANCEL_PROMPT);
+    let body = format!(
+        "El uso volvió a estar por debajo del límite. Avisé a {} de {} pane{}.",
+        reached.len(),
+        wrap.panes.len(),
+        plural(wrap.panes.len())
+    );
+    herdr.notify(&format!("Cierre cancelado, {}", usage_text(config, &wrap.kinds)), &body);
+    log(&format!("{}: cierre cancelado. {body}", config.provider.name()));
+}
+
+fn remove_file(config: &Config, path: &Path) -> Result<bool, String> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    if config.dry_run {
+        log(&format!("[dry-run] borraría {}", path.display()));
+        return Ok(true);
+    }
+    fs::remove_file(path)
+        .map(|_| true)
+        .map_err(|err| format!("no pude borrar {}: {err}", path.display()))
+}
+
+fn reset(config: &Config) -> Result<(), String> {
+    let name = config.provider.name();
+    let state_path = config.state_path();
+    let meter_path = config.meter_path();
+    let _state_lock = lock_state(&state_path).map_err(|err| format!("no pude tomar el candado del estado: {err}"))?;
+    let _meter_lock = lock_state(&meter_path).map_err(|err| format!("no pude tomar el candado del uso: {err}"))?;
+    let state = load_state(&state_path);
+    cancel_timer(config, &state);
+    if let Some(wrap) = &state.wrap {
+        let panes: Vec<&str> = wrap.panes.iter().map(|pane| pane.pane_id.as_str()).collect();
+        let asked = if panes.is_empty() { "ninguno".to_string() } else { panes.join(", ") };
+        println!(
+            "{name}: había un cierre abierto ({}); panes avisados que ya no se retoman solos: {asked}",
+            kinds_text(&wrap.kinds)
+        );
+    }
+    let state_removed = remove_file(config, &state_path)?;
+    let meter_removed = remove_file(config, &meter_path)?;
+    if config.dry_run {
+        return Ok(());
+    }
+    println!(
+        "{name}: estado {}, lecturas de uso {}",
+        if state_removed { "borrado" } else { "sin archivo" },
+        if meter_removed { "borradas" } else { "sin archivo" }
+    );
+    Ok(())
 }
 
 fn resume(config: &Config, herdr: &Herdr, wrap: &Wrap) -> Option<Wrap> {
@@ -805,8 +890,15 @@ fn hook(config: &Config, herdr: &Herdr) -> Result<(), String> {
         Action::Nothing => {
             if in_wrap_window(&state, Utc::now())
                 && let Some(wrap) = state.wrap.as_mut()
+                && wrap_still_hot(&limits, wrap, Utc::now(), config.threshold)
             {
                 catch_up(config, herdr, &limits, wrap);
+            }
+        }
+        Action::Cancel => {
+            if let Some(wrap) = state.wrap.take() {
+                cancel_wrap(config, herdr, &wrap);
+                cancel_timer(config, &state);
             }
         }
         Action::WrapUp { resume_at, kinds } => {
@@ -856,7 +948,9 @@ fn main() -> ExitCode {
         statusline(&config);
         return ExitCode::SUCCESS;
     }
-    ensure_stable_link(&config);
+    if config.mode != Mode::Reset {
+        ensure_stable_link(&config);
+    }
     let herdr = Herdr {
         bin: &config.herdr,
         socket: config.socket.as_deref(),
@@ -868,7 +962,12 @@ fn main() -> ExitCode {
         if !provider_present(&config) {
             continue;
         }
-        if let Err(err) = hook(&config, &herdr) {
+        let result = if config.mode == Mode::Reset {
+            reset(&config)
+        } else {
+            hook(&config, &herdr)
+        };
+        if let Err(err) = result {
             log(&format!("{}: {err}", provider.name()));
             failed = true;
         }
