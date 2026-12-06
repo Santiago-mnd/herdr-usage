@@ -558,12 +558,15 @@ fn cancel_timer(config: &Config, state: &State) {
     }
 }
 
-fn cancel_wrap(config: &Config, herdr: &Herdr, wrap: &Wrap) {
+fn cancel_wrap(config: &Config, herdr: &Herdr, wrap: &Wrap) -> bool {
     let targets = match herdr.agents() {
         Ok(agents) => cancel_targets(&agents, wrap),
         Err(err) => {
-            log(&format!("no pude listar los agentes: {err}"));
-            Vec::new()
+            log(&format!(
+                "{}: no pude listar los agentes: {err}; el cierre sigue abierto y reintento en el siguiente evento",
+                config.provider.name()
+            ));
+            return false;
         }
     };
     let reached = deliver(config, herdr, targets, CANCEL_PROMPT);
@@ -575,6 +578,7 @@ fn cancel_wrap(config: &Config, herdr: &Herdr, wrap: &Wrap) {
     );
     herdr.notify(&format!("Cierre cancelado, {}", usage_text(config, &wrap.kinds)), &body);
     log(&format!("{}: cierre cancelado. {body}", config.provider.name()));
+    true
 }
 
 fn remove_file(config: &Config, path: &Path) -> Result<bool, String> {
@@ -896,8 +900,10 @@ fn hook(config: &Config, herdr: &Herdr) -> Result<(), String> {
             }
         }
         Action::Cancel => {
-            if let Some(wrap) = state.wrap.take() {
-                cancel_wrap(config, herdr, &wrap);
+            if let Some(wrap) = state.wrap.clone()
+                && cancel_wrap(config, herdr, &wrap)
+            {
+                state.wrap = None;
                 cancel_timer(config, &state);
             }
         }
