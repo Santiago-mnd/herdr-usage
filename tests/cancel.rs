@@ -79,3 +79,26 @@ fn cancel_keeps_the_wrap_when_the_panes_cannot_be_listed() {
     assert!(!log.contains("estado nuevo"), "{log}");
     assert!(!log.contains("systemctl"), "{log}");
 }
+
+#[test]
+fn reset_names_the_other_sessions_left_with_an_open_wrap() {
+    let dir = scratch("reset");
+    let resume = (Utc::now() + Duration::hours(3)).to_rfc3339();
+    let open = format!(r#"{{"wrap":{{"resume_at":"{resume}","kinds":["seven_day"],"panes":[]}}}}"#);
+    fs::write(dir.join("tania.json"), &open).unwrap();
+    fs::write(dir.join("quiet.json"), r#"{"wrap":null}"#).unwrap();
+    fs::write(dir.join("default.json"), &open).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_herdr-usage"))
+        .args(["reset", "--provider", "claude", "--dry-run"])
+        .env("HOME", &dir)
+        .env("HERDR_PLUGIN_STATE_DIR", &dir)
+        .env_remove("HERDR_PLUGIN_ID")
+        .env_remove("HERDR_SOCKET_PATH")
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(printed.contains("la sesión tania"), "{printed}");
+    assert!(!printed.contains("la sesión quiet"), "{printed}");
+    assert!(!printed.contains("la sesión default"), "{printed}");
+}

@@ -594,6 +594,23 @@ fn remove_file(config: &Config, path: &Path) -> Result<bool, String> {
         .map_err(|err| format!("no pude borrar {}: {err}", path.display()))
 }
 
+fn other_open_wraps(config: &Config, state_path: &Path) -> Vec<String> {
+    if config.state.is_some() {
+        return Vec::new();
+    }
+    let Some(entries) = state_path.parent().and_then(|dir| fs::read_dir(dir).ok()) else {
+        return Vec::new();
+    };
+    let mut sessions: Vec<String> = entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path != state_path && path.extension().is_some_and(|extension| extension == "json"))
+        .filter(|path| load_state(path).wrap.is_some())
+        .filter_map(|path| path.file_stem().and_then(|stem| stem.to_str()).map(String::from))
+        .collect();
+    sessions.sort();
+    sessions
+}
+
 fn reset(config: &Config) -> Result<(), String> {
     let name = config.provider.name();
     let state_path = config.state_path();
@@ -608,6 +625,11 @@ fn reset(config: &Config) -> Result<(), String> {
         println!(
             "{name}: había un cierre abierto ({}); panes avisados que ya no se retoman solos: {asked}",
             kinds_text(&wrap.kinds)
+        );
+    }
+    for session in other_open_wraps(config, &state_path) {
+        println!(
+            "{name}: la sesión {session} conserva un cierre abierto y se queda sin lecturas; no se cancela ni se recorre y retoma a su hora. Para borrarlo, corre reset también en esa sesión."
         );
     }
     let state_removed = remove_file(config, &state_path)?;
