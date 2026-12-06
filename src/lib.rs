@@ -596,6 +596,19 @@ fn hot_limits<'a>(
         .filter(move |limit| limit.resets_at > now && limit.percent_used >= threshold)
 }
 
+pub const CANCEL_HYSTERESIS: f64 = 5.0;
+
+fn held_limits<'a>(limits: &'a [Limit], wrap: &Wrap, now: DateTime<Utc>, threshold: f64) -> Vec<&'a Limit> {
+    limits
+        .iter()
+        .filter(|limit| limit.resets_at > now)
+        .filter(|limit| {
+            limit.percent_used >= threshold
+                || (wrap.kinds.contains(&limit.kind) && limit.percent_used > threshold - CANCEL_HYSTERESIS)
+        })
+        .collect()
+}
+
 pub fn evaluate(
     limits: &[Limit],
     state: &State,
@@ -605,7 +618,7 @@ pub fn evaluate(
 ) -> Action {
     let hot: Vec<&Limit> = hot_limits(limits, now, threshold).collect();
     let latest_reset = hot.iter().map(|limit| limit.resets_at + margin).max();
-    let kinds = || hot.iter().map(|limit| limit.kind.clone()).collect::<Vec<_>>();
+    let kinds = |held: &[&Limit]| held.iter().map(|limit| limit.kind.clone()).collect::<Vec<_>>();
 
     let read = |kind: &String| limits.iter().any(|limit| &limit.kind == kind && limit.resets_at > now);
     let before_reset = |wrap: &Wrap| {
@@ -615,22 +628,26 @@ pub fn evaluate(
     match (&state.wrap, latest_reset) {
         (Some(wrap), Some(resume_at)) if resume_at > wrap.resume_at => Action::Extend {
             resume_at,
-            kinds: kinds(),
+            kinds: kinds(&hot),
         },
         (Some(wrap), _) if now >= wrap.resume_at => Action::Resume,
-        (Some(wrap), None) if before_reset(wrap) => Action::Cancel,
-        (Some(wrap), Some(resume_at))
-            if before_reset(wrap) && wrap.resume_at - resume_at > Duration::minutes(SAME_WINDOW_SLACK_MINUTES) =>
-        {
-            Action::Extend {
-                resume_at,
-                kinds: kinds(),
+        (Some(wrap), _) if before_reset(wrap) => {
+            let held = held_limits(limits, wrap, now, threshold);
+            match held.iter().map(|limit| limit.resets_at + margin).max() {
+                None => Action::Cancel,
+                Some(resume_at) if wrap.resume_at - resume_at > Duration::minutes(SAME_WINDOW_SLACK_MINUTES) => {
+                    Action::Extend {
+                        resume_at,
+                        kinds: kinds(&held),
+                    }
+                }
+                Some(_) => Action::Nothing,
             }
         }
         (Some(_), _) => Action::Nothing,
         (None, Some(resume_at)) => Action::WrapUp {
             resume_at,
-            kinds: kinds(),
+            kinds: kinds(&hot),
         },
         (None, None) => Action::Nothing,
     }
@@ -1313,10 +1330,56 @@ mod tests {
     fn open_wrap_is_cancelled_when_its_limits_read_below_the_threshold() {
         let state = open_wrap(&["seven_day"], 20);
         assert_eq!(run(&[limit("seven_day", 1.0, 20)], &state, 9), Action::Cancel);
-        assert_eq!(run(&[limit("seven_day", 89.9, 20)], &state, 9), Action::Cancel);
+        assert_eq!(run(&[limit("seven_day", 85.0, 20)], &state, 9), Action::Cancel);
         assert_eq!(run(&[limit("seven_day", 90.0, 20)], &state, 9), Action::Nothing);
         let both = open_wrap(&["five_hour", "seven_day"], 20);
         assert_eq!(run(&[limit("five_hour", 3.0, 10), limit("seven_day", 1.0, 20)], &both, 9), Action::Cancel);
+    }
+
+    #[test]
+    fn a_reading_just_under_the_threshold_does_not_cancel_the_wrap() {
+        let state = open_wrap(&["seven_day"], 20);
+        assert_eq!(run(&[limit("seven_day", 89.9, 20)], &state, 9), Action::Nothing);
+        assert_eq!(run(&[limit("seven_day", 85.1, 20)], &state, 9), Action::Nothing);
+        let both = open_wrap(&["five_hour", "seven_day"], 20);
+        assert_eq!(run(&[limit("five_hour", 3.0, 10), limit("seven_day", 88.0, 20)], &both, 9), Action::Nothing);
+        assert_ne!(run(&[limit("five_hour", 88.0, 10), limit("seven_day", 3.0, 20)], &both, 9), Action::Cancel);
+        assert_eq!(run(&[limit("seven_day", 88.0, 20)], &State::default(), 9), Action::Nothing);
+    }
+
+    #[test]
+    fn a_reading_bouncing_around_the_threshold_asks_to_wrap_up_only_once() {
+        let mut state = State::default();
+        let mut actions = Vec::new();
+        for percent in [89.0, 96.0, 89.0, 97.0, 88.0, 91.0] {
+            let limits = [limit("five_hour", percent, 10)];
+            let action = run(&limits, &state, 8);
+            match &action {
+                Action::WrapUp { resume_at, kinds } => {
+                    state.wrap = Some(Wrap {
+                        resume_at: *resume_at,
+                        kinds: kinds.clone(),
+                        panes: vec![],
+                        attempts: 0,
+                    });
+                }
+                Action::Cancel => state.wrap = None,
+                _ => {}
+            }
+            actions.push(action);
+        }
+        let wraps = actions.iter().filter(|action| matches!(action, Action::WrapUp { .. })).count();
+        assert_eq!(wraps, 1);
+        assert!(!actions.contains(&Action::Cancel));
+    }
+
+    #[test]
+    fn the_later_limit_just_under_the_threshold_does_not_move_the_resume_time() {
+        let state = open_wrap(&["five_hour", "seven_day"], 20);
+        let limits = [limit("five_hour", 95.0, 10), limit("seven_day", 88.0, 20)];
+        assert_eq!(run(&limits, &state, 9), Action::Nothing);
+        let cooled = [limit("five_hour", 95.0, 10), limit("seven_day", 85.0, 20)];
+        assert!(matches!(run(&cooled, &state, 9), Action::Extend { .. }));
     }
 
     #[test]
