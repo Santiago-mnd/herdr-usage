@@ -2,9 +2,9 @@
 
 [Read in English](README.md)
 
-**herdr-usage** es un plugin de [herdr](https://herdr.dev), el multiplexor de terminal para agentes de código. Está escrito en Rust, va en la versión 0.3.0 y se encuentra en una etapa temprana; su autor lo usa a diario en un VPS Linux con varios panes de agentes abiertos a la vez.
+**herdr-usage** es un plugin de [herdr](https://herdr.dev), el multiplexor de terminal para agentes de código. Está escrito en Rust, va en la versión 0.4.0 y se encuentra en una etapa temprana; su autor lo usa a diario en un VPS Linux con varios panes de agentes abiertos a la vez.
 
-Cuando se agota una ventana de uso del plan de Claude o Codex, un agente puede quedarse a media tarea. El plugin muestra cuánto uso queda en la barra de Claude Code, pide a los agentes que preparen un cierre al llegar al umbral y programa su regreso después del reinicio.
+Cuando se agota una ventana de uso del plan de Claude o Codex, un agente puede quedarse a media tarea. El plugin muestra cuánto uso queda en la barra de Claude Code y, al llegar al umbral, pide a los agentes que guarden su avance y sigan trabajando. También programa un aviso para cuando se reinicie la ventana; este comportamiento se puede cambiar con `on_threshold`.
 
 ## Cómo funciona
 
@@ -18,11 +18,13 @@ El plugin reúne cuatro funciones:
 
    Las barras se ajustan al ancho de la terminal que Claude Code entrega en `COLUMNS`: miden de 6 a 30 celdas cada una y dejan 10 columnas libres para los avisos de Claude Code. En una terminal angosta, el texto se acorta a `(1 h 1 min)`; además, la barra cambia de tamaño en el siguiente redibujado, no al momento de redimensionar la ventana. Codex no tiene barra: su statusline solo acepta elementos integrados, así que `herdr-usage statusline` funciona únicamente con Claude Code.
 
-2. **Cierre ordenado.** Al llegar una ventana al 90 %, pide a los panes del agente correspondiente que están trabajando, además del que acaba de terminar su turno, que hagan commit y push de su rama. También les pide una nota breve sobre dónde se quedaron y qué sigue. Envía esa petición una sola vez por ventana: un límite de Claude solo avisa a panes de Claude; uno de Codex solo avisa a panes de Codex. Si falla la lista de agentes o el envío a un pane, vuelve a pedirle el cierre en el siguiente evento antes del reinicio; también alcanza a los panes que empiezan a trabajar después de la primera petición.
+2. **Aviso al llegar al umbral.** Cuando una ventana llega al 90 % por defecto, el plugin actúa según `on_threshold`. En `checkpoint`, pide a los panes del agente correspondiente que están trabajando, además del que acaba de terminar su turno, que hagan commit y push de su rama, dejen una nota breve de dónde van y qué sigue, y continúen; si ya habían terminado, no deben empezar nada nuevo. En `stop`, les pide que guarden su avance y no empiecen nada nuevo hasta el aviso de regreso. En `notify`, solo muestra un aviso de herdr. La petición se envía una sola vez por ventana: un límite de Claude solo avisa a panes de Claude; uno de Codex solo avisa a panes de Codex. Si falla la lista de agentes o el envío a un pane, vuelve a intentarlo en el siguiente evento antes del reinicio; también alcanza a los panes que empiezan a trabajar después de la primera petición.
 
-3. **Regreso.** Dos minutos después de la hora de reinicio, envía «retoma» a esos mismos panes, siempre que conserven la misma sesión de agente y estén en reposo (`idle` o `done`). Cada agente tiene su propia tarea de regreso.
+3. **Regreso.** Dos minutos después de la hora de reinicio, en `checkpoint` y `stop` envía un mensaje a esos mismos panes, siempre que conserven la misma sesión de agente y estén en reposo (`idle` o `done`). En `checkpoint`, les indica que retomen solo si el límite los cortó a media tarea; en `stop`, les pide retomar según la nota que dejaron. En `notify`, solo muestra un aviso de herdr. Cada agente tiene su propia tarea de regreso.
 
 4. **Aviso para la persona.** Muestra un solo aviso de herdr por evento mediante `herdr notification show`, aunque haya varios panes involucrados. El aviso nombra al agente; por ejemplo, «Uso semanal de Codex cerca del límite» o «Se reinició el uso de 5 h de Claude».
+
+Si el uso baja al menos cinco puntos por debajo del umbral antes del reinicio, el plugin cancela el aviso pendiente y la tarea de regreso. Con el umbral en 90 %, esto ocurre al llegar a 85 % o menos. En `stop`, avisa a los panes que pueden seguir; en `checkpoint`, no les escribe porque nunca se detuvieron. En `notify`, solo muestra un aviso de herdr. Si no puede listar los panes al cancelar, conserva el aviso y vuelve a intentarlo en el siguiente evento.
 
 Los mensajes dirigidos a los agentes están en español y comienzan con `[herdr-usage]`. El plugin no hace llamadas de red ni consulta servicios externos: obtiene el uso de Claude del JSON que Claude Code entrega a la statusline y el de Codex de sus archivos locales de sesión. Si varias sesiones escriben una lectura al mismo tiempo, conserva la ventana más reciente; dentro de una misma ventana, conserva el porcentaje más alto.
 
@@ -98,7 +100,28 @@ Revisa la bitácora de cada ejecución:
 herdr plugin log list --plugin herdr-usage
 ```
 
-El umbral predeterminado es 90 % y el margen tras el reinicio es de dos minutos para ambos agentes. El subcomando `hook` acepta `--threshold` y `--margin`; todavía no hay una forma cómoda de configurarlos para el plugin instalado.
+El umbral predeterminado es 90 % y el margen tras el reinicio es de dos minutos para ambos agentes. `herdr-usage status` lee la configuración y muestra el modo activo; por defecto indica: `al 90 %: los panes guardan su avance y siguen trabajando (on_threshold = checkpoint)`. El subcomando `hook` acepta `--on-threshold <checkpoint|stop|notify>`, `--threshold <n>` y `--margin`; este último solo se configura por línea de comandos.
+
+## Configuración
+
+El archivo es `config.toml`, dentro de la carpeta que herdr pasa al plugin mediante `HERDR_PLUGIN_CONFIG_DIR`. En el VPS Linux del autor, la ruta es `~/.config/herdr/plugins/config/herdr-usage/config.toml`. Fuera de herdr, si esa variable no existe, el plugin usa `$XDG_CONFIG_HOME/herdr/plugins/config/herdr-usage/config.toml` o, si tampoco existe `XDG_CONFIG_HOME`, `~/.config/herdr/plugins/config/herdr-usage/config.toml`. El archivo no existe hasta que lo creas; sin él se usan los valores predeterminados.
+
+Puedes definir dos claves:
+
+| Clave | Valores | Predeterminado |
+|---|---|---|
+| `on_threshold` | `checkpoint`: guardar y seguir; `stop`: guardar y esperar el regreso; `notify`: avisos de herdr sin mensajes a los panes | `checkpoint` |
+| `threshold` | Número mayor que 0 y hasta 100 | `90` |
+
+Cada línea usa `clave = valor`. Las comillas del valor son opcionales y `#` inicia un comentario, incluso al final de una línea. Este ejemplo configura el comportamiento anterior de detener a los agentes al 95 %:
+
+```toml
+# herdr-usage
+on_threshold = "stop"
+threshold = 95
+```
+
+Si hay una clave desconocida, un modo inválido o un umbral que no es un número o está fuera de rango, el plugin registra el error en su log y usa los valores predeterminados para todo el archivo. Sigue funcionando. Las opciones de línea de comandos `--on-threshold` y `--threshold` prevalecen sobre el archivo.
 
 ## Desinstalación
 

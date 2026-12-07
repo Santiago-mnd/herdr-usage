@@ -2,9 +2,9 @@
 
 [Leer en español](README.es.md)
 
-herdr-usage is an early-stage, Rust-based plugin for [herdr](https://herdr.dev), a terminal multiplexer for coding agents. Santiago García uses version 0.3.0 daily on a Linux VPS with several Claude Code panes running at once.
+herdr-usage is an early-stage, Rust-based plugin for [herdr](https://herdr.dev), a terminal multiplexer for coding agents. Santiago García uses it daily on a Linux VPS with several Claude Code panes running at once; the current version is 0.4.0.
 
-When a Claude Code or Codex CLI plan’s usage window runs out, agents can stop midway through a task. herdr-usage asks them to leave a handoff before the limit, then prompts those same panes to resume after the window resets.
+When a Claude Code or Codex CLI plan’s usage window approaches its limit, agents can stop midway through a task. By default, herdr-usage asks them to save their progress and keep working, then prompts them to resume if the limit interrupts them before the window resets.
 
 ## How it works
 
@@ -22,11 +22,19 @@ The plugin has four parts:
 
    The bar labels and agent messages are in Spanish; `sem` means *weekly*. Codex CLI’s statusline accepts only built-in elements, so there is no Codex usage bar; `herdr-usage statusline` works only with Claude Code.
 
-2. **Handoff.** At 90%, the plugin asks working panes of the affected agent, plus the pane that just finished its turn, to commit and push their branches. It also asks each agent to leave a short note about where it stopped and what comes next. It sends this request once per usage window. If it could not list agents or send the request to a pane, it asks again on the next event before the reset; this also covers panes that start working after the first request. A Claude limit affects only Claude panes, and a Codex limit affects only Codex panes.
+2. **Threshold action.** At 90% by default, `on_threshold` determines what happens to working panes of the affected agent, plus the pane that just finished its turn. The plugin acts once per usage window. If it could not list agents or send a request to a pane, it tries again on the next event before the reset; this also covers panes that start working after the first request. A Claude limit affects only Claude panes, and a Codex limit affects only Codex panes.
 
-3. **Resume.** Two minutes after the reset, the plugin sends `retoma` (“resume”) to those same panes. It does so only when a pane still has the same agent session and its status is `idle` or `done`. If sending the message fails or herdr does not respond, it retries after five minutes, up to three attempts in total. Claude and Codex have separate resume tasks.
+   | Mode | At the threshold |
+   |---|---|
+   | `checkpoint` (default) | Ask the panes to commit and push their branches, leave a short note about their progress and next steps, and keep working. A pane that already finished should not start anything new. |
+   | `stop` | Ask for the same commit, push, and note, then tell the panes not to start anything new until the reset notice. This was the behavior before version 0.4.0. |
+   | `notify` | Show a herdr notice without writing to the panes. |
+
+3. **Resume.** Two minutes after the reset, `checkpoint` and `stop` send a message to the same panes, provided each pane still has the same agent session and its status is `idle` or `done`. In `checkpoint`, the message asks a pane to `retoma` (“resume”) only if the limit interrupted its task; a pane that finished has nothing to do. In `stop`, the message tells the pane to `retoma` (“resume”) from its note. In `notify`, the plugin shows a herdr notice and sends no pane message. If sending a pane message fails or herdr does not respond, the plugin retries after five minutes, up to three attempts in total. Claude and Codex have separate resume tasks.
 
 4. **Human notification.** Each event produces one `herdr notification show` notice for you, regardless of how many panes are involved. The notice names the agent, such as “Uso semanal de Codex cerca del límite” or “Se reinició el uso de 5 h de Claude.”
+
+If usage falls at least five points below the threshold before the reset—for example, to 85% or less with a 90% threshold—the plugin cancels the pending notice and resume task. In `stop`, it tells the panes they can continue; in `checkpoint`, it sends no pane message; in `notify`, it shows only a herdr notice. If it cannot list panes while canceling, it keeps the pending notice and tries again on the next event.
 
 Agent messages begin with `[herdr-usage]`. See [docs/agents.md](docs/agents.md) for what those messages mean and what an agent is expected to do.
 
@@ -104,7 +112,21 @@ View the log for each plugin execution:
 herdr plugin log list --plugin herdr-usage
 ```
 
-The hook defaults to a 90% threshold and a two-minute reset margin for both agents. Its `--threshold` and `--margin` options can change those values, though there is not yet a convenient way to configure them for the installed plugin.
+The hook defaults to a 90% threshold, `checkpoint` mode, and a two-minute reset margin for both agents. Set the threshold and mode in `config.toml`, or override them with the hook’s `--threshold` and `--on-threshold` options. The reset margin can be changed only with `--margin`.
+
+## Configuration
+
+Create `config.toml` in the directory herdr passes to the plugin through `HERDR_PLUGIN_CONFIG_DIR`. On the author’s Linux VPS, the file is `~/.config/herdr/plugins/config/herdr-usage/config.toml`. Outside herdr, the plugin uses `$XDG_CONFIG_HOME/herdr/plugins/config/herdr-usage/`, or `~/.config/herdr/plugins/config/herdr-usage/` if `XDG_CONFIG_HOME` is unset. The file does not exist until you create it; without it, the defaults apply.
+
+Set `on_threshold` to `checkpoint`, `stop`, or `notify`, and `threshold` to a number greater than 0 and no greater than 100. The format is `key = value`; value quotes are optional, and `#` starts a comment, including at the end of a line. For example:
+
+```toml
+# herdr-usage
+on_threshold = "stop"
+threshold = 95
+```
+
+If the file has an unknown key, an invalid mode, or a nonnumeric or out-of-range threshold, the plugin records the error in its log and uses the defaults for the entire file. It continues running. Command-line options take precedence over the file: `herdr-usage hook --on-threshold <checkpoint|stop|notify>` and `--threshold <n>`. The two-minute reset margin remains a command-line-only `--margin` option. `herdr-usage status` reads the same file and shows the active mode, for example: `al 90 %: los panes guardan su avance y siguen trabajando (on_threshold = checkpoint)` (“at 90%: panes save their progress and keep working”).
 
 ## Uninstall
 
