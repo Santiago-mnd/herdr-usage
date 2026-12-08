@@ -7,16 +7,18 @@ use std::process::{Command, ExitCode};
 use chrono::{DateTime, Duration, Local, Utc};
 use herdr_usage::schedule::job_name;
 use herdr_usage::{
-    Action, Agent, CANCEL_PROMPT, Limit, Meter, PaneRef, Provider, RESUME_PROMPT, Readiness, State, Wrap,
-    cancel_targets, catch_up_targets, evaluate, in_wrap_window, kind_label, limits_from_codex_rollout, merge_limits,
-    meter_file_json, observe, parse_meter_file, readiness, reading_from_statusline, render_meter, retry_resume,
-    session_from_socket, timer_needed, wrap_still_hot, wrap_up_prompt, wrap_up_targets,
+    Action, Agent, Limit, Meter, OnThreshold, PaneRef, Provider, Readiness, State, Wrap, cancel_targets,
+    catch_up_targets, evaluate, in_wrap_window, kind_label, limits_from_codex_rollout, merge_limits, meter_file_json,
+    observe, parse_config, parse_meter_file, readiness, reading_from_statusline, render_meter, retry_resume,
+    session_from_socket, timer_needed, wrap_still_hot, wrap_up_targets,
 };
 use serde_json::Value;
 #[cfg(unix)]
 use herdr_usage::{LinkAction, LinkState, stable_link_action};
 
 const PLUGIN_STATE_SUBDIR: &str = "herdr/plugins/herdr-usage";
+const PLUGIN_CONFIG_SUBDIR: &str = "herdr/plugins/config/herdr-usage";
+const CONFIG_FILE: &str = "config.toml";
 const CODEX_DAYS_SCANNED: usize = 7;
 const CODEX_FILES_TRIED: usize = 3;
 const CODEX_TAIL_BYTES: u64 = 1 << 20;
@@ -38,14 +40,20 @@ Opciones:
   --meter <ruta>      archivo de uso (por defecto <estado del plugin>/meter/<proveedor>.json); sin --provider es el de Claude
   --state <ruta>      archivo de estado (por defecto <estado del plugin>/<sesión>.json para Claude
                       y <estado del plugin>/codex/<sesión>.json para Codex); sin --provider es el de Claude
-  --threshold <n>     porcentaje que dispara el cierre ordenado (por defecto 90)
+  --threshold <n>     porcentaje que dispara el aviso a los panes (por defecto 90)
+  --on-threshold <m>  qué pasa al llegar al umbral: checkpoint (guardan su avance y siguen; por defecto),
+                      stop (cierran lo que llevan y esperan el reinicio) o notify (solo el aviso, sin escribirles)
   --margin <min>      minutos de espera después del reinicio antes de retomar (por defecto 2)
   --herdr <ruta>      binario de herdr (por defecto HERDR_BIN_PATH o herdr)
   --socket <ruta>     socket de la sesión de herdr (por defecto HERDR_SOCKET_PATH)
   --job <nombre>      lo pasa la tarea de regreso para borrarse al terminar
   --dry-run           imprime los comandos de herdr y del programador en vez de correrlos
   --only-pane <id>    para pruebas: el cierre solo se le pide a ese pane
-  -h, --help          muestra esta ayuda";
+  -h, --help          muestra esta ayuda
+
+Configuración: <carpeta de configuración del plugin>/config.toml (HERDR_PLUGIN_CONFIG_DIR, o
+~/.config/herdr/plugins/config/herdr-usage) acepta on_threshold = \"checkpoint\" | \"stop\" | \"notify\"
+y threshold = <n>. Las opciones de la línea de comandos mandan sobre el archivo.";
 
 #[derive(Clone, PartialEq)]
 enum Mode {
@@ -64,6 +72,7 @@ struct Config {
     meter: Option<PathBuf>,
     state: Option<PathBuf>,
     threshold: f64,
+    on_threshold: OnThreshold,
     margin: Duration,
     dry_run: bool,
     herdr: String,
@@ -89,6 +98,33 @@ fn plugin_state_dir() -> PathBuf {
             .unwrap_or_else(|| home().join(".local/state"))
             .join(PLUGIN_STATE_SUBDIR)
     })
+}
+
+fn plugin_config_dir() -> PathBuf {
+    env::var_os("HERDR_PLUGIN_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| {
+        env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join(".config"))
+            .join(PLUGIN_CONFIG_SUBDIR)
+    })
+}
+
+fn apply_config_file(config: &mut Config) {
+    let path = plugin_config_dir().join(CONFIG_FILE);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return;
+    };
+    match parse_config(&text) {
+        Ok(file) => {
+            if let Some(on_threshold) = file.on_threshold {
+                config.on_threshold = on_threshold;
+            }
+            if let Some(threshold) = file.threshold {
+                config.threshold = threshold;
+            }
+        }
+        Err(err) => log(&format!("{}: {err}; uso los valores por defecto", path.display())),
+    }
 }
 
 impl Config {
@@ -136,6 +172,7 @@ fn parse_args() -> Result<Option<Config>, String> {
         meter: None,
         state: None,
         threshold: 90.0,
+        on_threshold: OnThreshold::default(),
         margin: Duration::minutes(2),
         dry_run: false,
         herdr: env::var("HERDR_BIN_PATH")
@@ -148,6 +185,9 @@ fn parse_args() -> Result<Option<Config>, String> {
         socket: env::var("HERDR_SOCKET_PATH").ok(),
         job: None,
     };
+    if config.mode != Mode::Statusline {
+        apply_config_file(&mut config);
+    }
     let mut provider = None;
     while let Some(arg) = args.next() {
         let mut value = |name: &str| args.next().ok_or(format!("falta el valor de {name}"));
@@ -162,6 +202,11 @@ fn parse_args() -> Result<Option<Config>, String> {
                 config.threshold = value("--threshold")?
                     .parse()
                     .map_err(|_| "--threshold espera un número".to_string())?
+            }
+            "--on-threshold" => {
+                let raw = value("--on-threshold")?;
+                config.on_threshold = OnThreshold::parse(&raw)
+                    .ok_or(format!("--on-threshold acepta checkpoint, stop o notify, no {raw}"))?;
             }
             "--margin" => {
                 let minutes: i64 = value("--margin")?
@@ -479,7 +524,13 @@ fn when_text(moment: DateTime<Utc>) -> String {
 }
 
 fn wrap_up(config: &Config, herdr: &Herdr, limits: &[Limit], kinds: Vec<String>, resume_at: DateTime<Utc>) -> Wrap {
-    let text = wrap_up_prompt(limits, &kinds);
+    let when = when_text(resume_at);
+    let Some(text) = config.on_threshold.threshold_prompt(limits, &kinds) else {
+        let body = format!("No les escribí a los panes (on_threshold = notify). Se reinicia a las {when}.");
+        herdr.notify(&format!("{} cerca del límite", capitalize(&usage_text(config, &kinds))), &body);
+        log(&format!("{}: {body}", config.provider.name()));
+        return Wrap { resume_at, kinds, panes: Vec::new(), attempts: 0 };
+    };
     let listed = herdr.agents();
     let targets = match &listed {
         Ok(agents) => wrap_up_targets(agents, config.provider, config.event_pane.as_deref()),
@@ -489,11 +540,16 @@ fn wrap_up(config: &Config, herdr: &Herdr, limits: &[Limit], kinds: Vec<String>,
         }
     };
     let reached = deliver(config, herdr, targets, &text);
-    let when = when_text(resume_at);
     let body = if listed.is_err() {
         format!("No pude ver los panes; reintento en el siguiente evento. Se reinicia a las {when}.")
     } else if reached.is_empty() {
         format!("Ningún pane estaba trabajando. Se reinicia a las {when}.")
+    } else if config.on_threshold == OnThreshold::Checkpoint {
+        format!(
+            "Pedí a {} pane{} que guarden su avance; siguen trabajando. Si el límite los corta, los retomo a las {when}.",
+            reached.len(),
+            plural(reached.len())
+        )
     } else {
         format!(
             "Pedí cierre ordenado a {} pane{}. Los retomo a las {when}.",
@@ -529,6 +585,9 @@ fn deliver(config: &Config, herdr: &Herdr, targets: Vec<PaneRef>, text: &str) ->
 }
 
 fn catch_up(config: &Config, herdr: &Herdr, limits: &[Limit], wrap: &mut Wrap) {
+    let Some(text) = config.on_threshold.threshold_prompt(limits, &wrap.kinds) else {
+        return;
+    };
     let agents = match herdr.agents() {
         Ok(agents) => agents,
         Err(err) => {
@@ -540,11 +599,12 @@ fn catch_up(config: &Config, herdr: &Herdr, limits: &[Limit], wrap: &mut Wrap) {
     if targets.is_empty() {
         return;
     }
-    let reached = deliver(config, herdr, targets, &wrap_up_prompt(limits, &wrap.kinds));
+    let reached = deliver(config, herdr, targets, &text);
     if !reached.is_empty() {
         log(&format!(
-            "{}: pedí cierre ordenado a {} pane{} más",
+            "{}: pedí {} a {} pane{} más",
             config.provider.name(),
+            config.on_threshold.asked(),
             reached.len(),
             plural(reached.len())
         ));
@@ -559,6 +619,12 @@ fn cancel_timer(config: &Config, state: &State) {
 }
 
 fn cancel_wrap(config: &Config, herdr: &Herdr, wrap: &Wrap) -> bool {
+    let Some(text) = config.on_threshold.cancel_prompt() else {
+        let body = "El uso volvió a estar por debajo del límite; los panes no se habían detenido.".to_string();
+        herdr.notify(&format!("Aviso cancelado, {}", usage_text(config, &wrap.kinds)), &body);
+        log(&format!("{}: aviso cancelado. {body}", config.provider.name()));
+        return true;
+    };
     let targets = match herdr.agents() {
         Ok(agents) => cancel_targets(&agents, wrap),
         Err(err) => {
@@ -569,7 +635,7 @@ fn cancel_wrap(config: &Config, herdr: &Herdr, wrap: &Wrap) -> bool {
             return false;
         }
     };
-    let reached = deliver(config, herdr, targets, CANCEL_PROMPT);
+    let reached = deliver(config, herdr, targets, text);
     let body = format!(
         "El uso volvió a estar por debajo del límite. Avisé a {} de {} pane{}.",
         reached.len(),
@@ -648,11 +714,15 @@ fn reset(config: &Config) -> Result<(), String> {
 fn resume(config: &Config, herdr: &Herdr, wrap: &Wrap) -> Option<Wrap> {
     let mut resumed = 0;
     let mut failed = Vec::new();
-    for pane in &wrap.panes {
+    let (text, panes) = match config.on_threshold.resume_prompt() {
+        Some(text) => (text, wrap.panes.as_slice()),
+        None => ("", &[][..]),
+    };
+    for pane in panes {
         match herdr.readiness(pane) {
             Readiness::Skip => {}
             Readiness::Unknown => failed.push(pane.clone()),
-            Readiness::Ready => match herdr.prompt(&pane.pane_id, RESUME_PROMPT) {
+            Readiness::Ready => match herdr.prompt(&pane.pane_id, text) {
                 Ok(()) => resumed += 1,
                 Err(err) => {
                     log(&format!("no pude retomar {}: {err}", pane.pane_id));
@@ -891,6 +961,12 @@ fn status(config: &Config, limits: &[Limit], state: &State, action: &Action) {
             limit.resets_at.with_timezone(&Local).format("%Y-%m-%d %H:%M")
         );
     }
+    println!(
+        "al {:.0} %: {} (on_threshold = {})",
+        config.threshold,
+        config.on_threshold.describe(),
+        config.on_threshold.id()
+    );
     println!("sesión: {}", config.session);
     println!("estado ({}): {}", config.state_path().display(), serde_json::to_string(state).unwrap_or_default());
     if let Some(at) = state.timer_for {

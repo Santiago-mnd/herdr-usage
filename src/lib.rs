@@ -686,21 +686,140 @@ pub fn kind_label(kind: &str) -> String {
     }
 }
 
-pub fn wrap_up_prompt(limits: &[Limit], kinds: &[String]) -> String {
-    let detail = kinds
+fn usage_detail(limits: &[Limit], kinds: &[String]) -> String {
+    kinds
         .iter()
         .filter_map(|kind| limits.iter().find(|limit| &limit.kind == kind))
         .map(|limit| format!("{} al {:.0} %", kind_label(&limit.kind), limit.percent_used))
         .collect::<Vec<_>>()
-        .join(" y ");
+        .join(" y ")
+}
+
+pub fn wrap_up_prompt(limits: &[Limit], kinds: &[String]) -> String {
+    let detail = usage_detail(limits, kinds);
     format!(
         "[herdr-usage] El uso del plan va {detail}. Antes del corte, cierra lo que llevas: haz commit y push de tu rama y deja una nota breve de dónde te quedaste y qué sigue. No empieces nada nuevo; cuando se reinicie el uso te aviso para que retomes."
+    )
+}
+
+pub fn checkpoint_prompt(limits: &[Limit], kinds: &[String]) -> String {
+    let detail = usage_detail(limits, kinds);
+    format!(
+        "[herdr-usage] El uso del plan va {detail}. Guarda tu avance sin detenerte: haz commit y push de tu rama y deja una nota breve de dónde vas y qué sigue. Luego continúa con lo que estabas haciendo; si ya habías terminado, no empieces nada nuevo. Si el uso se acaba antes de que termines, te aviso cuando se reinicie para que retomes."
     )
 }
 
 pub const CANCEL_PROMPT: &str = "[herdr-usage] El aviso anterior quedó cancelado: el uso del plan está por debajo del límite. Puedes seguir trabajando.";
 
 pub const RESUME_PROMPT: &str = "[herdr-usage] Ya se reinició el uso del plan. Retoma donde te quedaste, según la nota que dejaste antes del corte.";
+
+pub const CHECKPOINT_RESUME_PROMPT: &str = "[herdr-usage] Ya se reinició el uso del plan. Si el límite te cortó a media tarea, retoma donde te quedaste según tu nota; si ya habías terminado, no hace falta hacer nada.";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OnThreshold {
+    #[default]
+    Checkpoint,
+    Stop,
+    Notify,
+}
+
+impl OnThreshold {
+    pub fn parse(raw: &str) -> Option<OnThreshold> {
+        match raw.trim() {
+            "checkpoint" => Some(OnThreshold::Checkpoint),
+            "stop" => Some(OnThreshold::Stop),
+            "notify" => Some(OnThreshold::Notify),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            OnThreshold::Checkpoint => "checkpoint",
+            OnThreshold::Stop => "stop",
+            OnThreshold::Notify => "notify",
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            OnThreshold::Checkpoint => "los panes guardan su avance y siguen trabajando",
+            OnThreshold::Stop => "los panes cierran lo que llevan y esperan el reinicio",
+            OnThreshold::Notify => "solo se muestra un aviso; no se les escribe a los panes",
+        }
+    }
+
+    pub fn threshold_prompt(self, limits: &[Limit], kinds: &[String]) -> Option<String> {
+        match self {
+            OnThreshold::Checkpoint => Some(checkpoint_prompt(limits, kinds)),
+            OnThreshold::Stop => Some(wrap_up_prompt(limits, kinds)),
+            OnThreshold::Notify => None,
+        }
+    }
+
+    pub fn resume_prompt(self) -> Option<&'static str> {
+        match self {
+            OnThreshold::Checkpoint => Some(CHECKPOINT_RESUME_PROMPT),
+            OnThreshold::Stop => Some(RESUME_PROMPT),
+            OnThreshold::Notify => None,
+        }
+    }
+
+    pub fn cancel_prompt(self) -> Option<&'static str> {
+        match self {
+            OnThreshold::Stop => Some(CANCEL_PROMPT),
+            OnThreshold::Checkpoint | OnThreshold::Notify => None,
+        }
+    }
+
+    pub fn asked(self) -> &'static str {
+        match self {
+            OnThreshold::Checkpoint => "un guardado sin parar",
+            OnThreshold::Stop => "cierre ordenado",
+            OnThreshold::Notify => "nada",
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct FileConfig {
+    pub on_threshold: Option<OnThreshold>,
+    pub threshold: Option<f64>,
+}
+
+pub fn parse_config(text: &str) -> Result<FileConfig, String> {
+    let mut config = FileConfig::default();
+    for (index, raw) in text.lines().enumerate() {
+        let number = index + 1;
+        let line = raw.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or(format!("línea {number}: falta «=»"))?;
+        let value = value.trim().trim_matches('"');
+        match key.trim() {
+            "on_threshold" => {
+                config.on_threshold = Some(
+                    OnThreshold::parse(value)
+                        .ok_or(format!("línea {number}: on_threshold acepta checkpoint, stop o notify"))?,
+                )
+            }
+            "threshold" => {
+                let threshold: f64 = value
+                    .parse()
+                    .map_err(|_| format!("línea {number}: threshold espera un número"))?;
+                if !(threshold > 0.0 && threshold <= 100.0) {
+                    return Err(format!("línea {number}: threshold va de 1 a 100"));
+                }
+                config.threshold = Some(threshold);
+            }
+            other => return Err(format!("línea {number}: clave desconocida: {other}")),
+        }
+    }
+    Ok(config)
+}
 
 #[cfg(test)]
 mod tests {
@@ -1537,5 +1656,61 @@ mod tests {
         let raw = r#"{"wrap":{"resume_at":"2026-11-08T10:00:00Z","kinds":["five_hour"],"panes":[]}}"#;
         let state: State = serde_json::from_str(raw).unwrap();
         assert_eq!(state.wrap.unwrap().attempts, 0);
+    }
+
+    #[test]
+    fn checkpoint_is_the_default_and_keeps_working() {
+        let limits = [limit("seven_day", 91.4, 10)];
+        let kinds = ["seven_day".to_string()];
+        assert_eq!(OnThreshold::default(), OnThreshold::Checkpoint);
+        let prompt = OnThreshold::Checkpoint.threshold_prompt(&limits, &kinds).unwrap();
+        assert!(prompt.contains("semanal al 91 %"));
+        assert!(prompt.contains("sin detenerte"));
+        assert!(!prompt.contains("No empieces nada nuevo;"));
+        assert_eq!(OnThreshold::Checkpoint.resume_prompt(), Some(CHECKPOINT_RESUME_PROMPT));
+        assert_eq!(OnThreshold::Checkpoint.cancel_prompt(), None);
+    }
+
+    #[test]
+    fn stop_keeps_the_old_wrap_up() {
+        let limits = [limit("seven_day", 92.0, 10)];
+        let kinds = ["seven_day".to_string()];
+        assert_eq!(OnThreshold::Stop.threshold_prompt(&limits, &kinds), Some(wrap_up_prompt(&limits, &kinds)));
+        assert_eq!(OnThreshold::Stop.resume_prompt(), Some(RESUME_PROMPT));
+        assert_eq!(OnThreshold::Stop.cancel_prompt(), Some(CANCEL_PROMPT));
+    }
+
+    #[test]
+    fn notify_never_writes_to_the_panes() {
+        let limits = [limit("seven_day", 95.0, 10)];
+        assert_eq!(OnThreshold::Notify.threshold_prompt(&limits, &["seven_day".into()]), None);
+        assert_eq!(OnThreshold::Notify.resume_prompt(), None);
+        assert_eq!(OnThreshold::Notify.cancel_prompt(), None);
+    }
+
+    #[test]
+    fn on_threshold_parses_its_three_ids() {
+        for mode in [OnThreshold::Checkpoint, OnThreshold::Stop, OnThreshold::Notify] {
+            assert_eq!(OnThreshold::parse(mode.id()), Some(mode));
+        }
+        assert_eq!(OnThreshold::parse("cortar"), None);
+    }
+
+    #[test]
+    fn config_file_reads_mode_and_threshold() {
+        let text = "# herdr-usage\non_threshold = \"stop\"\n\nthreshold = 95 # más tarde\n";
+        let config = parse_config(text).unwrap();
+        assert_eq!(config.on_threshold, Some(OnThreshold::Stop));
+        assert_eq!(config.threshold, Some(95.0));
+        assert_eq!(parse_config("").unwrap(), FileConfig::default());
+    }
+
+    #[test]
+    fn config_file_rejects_what_it_does_not_know() {
+        assert!(parse_config("on_threshold = \"cortar\"").unwrap_err().contains("línea 1"));
+        assert!(parse_config("threshold = 0").is_err());
+        assert!(parse_config("threshold = 120").is_err());
+        assert!(parse_config("modo = stop").unwrap_err().contains("clave desconocida"));
+        assert!(parse_config("on_threshold stop").unwrap_err().contains("falta"));
     }
 }
